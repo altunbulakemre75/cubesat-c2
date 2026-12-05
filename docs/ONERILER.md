@@ -4,12 +4,26 @@ Bu doküman, v0.1.1 sonrası en çok değer katacak işleri ve bunlar için **ko
 verilmesi gereken kararları** listeler. Kod sağlığı ve güvenlik konuları v0.1.1'de kapandı
 (bkz. CHANGELOG.md). Burada yalnızca yön kararları var.
 
+**Hedef kitle (5 Aralık 2026, topluluk geri bildirimiyle netleşti):** kendi uydusunu işleten
+ekipler. Bu ekiplerin ihtiyacı komut, ACK, geçiş planlama, FDIR ve kendi paket tanımları.
+Başka uyduları dinleyen istasyonların ihtiyacı farklı: geçiş takibi, AOS alarmı, Doppler. Onlar
+için SatNOGS ve topluluğun istasyon yazılımları zaten var. Öncelikler buna göre sıralandı.
+
 Öncelik sırası:
 
-1. Görev tanım dosyası
+1. Görev tanım dosyası. 1. adım tamamlandı; 2. adım (depolama) Emre'nin vakti olunca.
 2. Gerçek bir uyduyla uçtan uca demo
 3. Uplink komut doğrulaması
 4. Küçük işler
+
+Şimdilik yapılmayacaklar:
+
+| İş | Neden şimdi değil |
+|---|---|
+| Doppler hesabı, AOS alarmı | Dinleme istasyonlarının ihtiyacı. Mevcut araçlar bunu karşılıyor. Yalnızca komutlamaya hizmet ettiği yerde küçük iş olarak ele alınır. |
+| XTCE içe/dışa aktarma, CSP, Yamcs tarzı komut doğrulama aşamaları | Değerli ama büyük işler. Önce TOML tanım dosyası otursun. XTCE ileride Yamcs ile birlikte çalışmanın yolu olabilir. |
+| Kurulumsuz tarayıcı demosu, SSTV | Hedef kitlenin ana ihtiyacı değil. |
+| `satnogs-decoders` içe aktarma | AGPLv3; çekirdeğe alınmıyor (karar 2). |
 
 ---
 
@@ -170,7 +184,6 @@ birlikte yapılmalı.
 
 | İş | Neden | Efor |
 |---|---|---|
-| **Compose profilleri:** varsayılan çekirdek (db, redis, nats, backend, frontend, simulator); `--profile observability` ile Grafana/Prometheus/Loki/Promtail | "Hafif" vaadi. Varsayılan kurulumu 11 konteynerden 6'ya indirir, Promtail'in docker.sock erişimi de varsayılandan çıkar. | Küçük |
 | **Tailwind 4 geçişi** | Kalan iki dev-tooling uyarısı (`braces`, `postcss-selector-parser`) bunu gerektiriyor | Orta |
 | **K8s manifestlerini CI'da doğrulamak** (kind/k3d ile ayağa kaldırıp `/ready`) | Manifestler hiç bir cluster'da denenmedi | Orta |
 | **Çok protokollü ingestion:** `telemetry.raw.<protokol>.<kaynak>` konu yapısı, protokol başına adaptör | KISS/CCSDS adaptörleri var ama hatta bağlı değil. 1. maddeyle birlikte anlam kazanır. | Küçük |
@@ -193,12 +206,18 @@ birlikte yapılmalı.
      kullanılacak. Bunun için yeni bağımlılık gerekmiyor.
 3. **Tanım dosyaları bir klasörden okunacak.** `missions/*.toml` konteynere salt-okunur
    bağlanacak. API ile yükleme sonraya kaldı.
+4. **Compose profilleri: evet.**
+   - Varsayılan kurulum 6 çekirdek servisten oluşacak: db, redis, nats, backend, frontend,
+     simulator.
+   - Grafana, Prometheus, Loki ve Promtail `--profile observability` ile açılacak.
+   - Ölçüm (5 Aralık 2026): çekirdek ~270 MB RAM, tamamı ~1,1 GB. Promtail'in
+     docker.sock erişimi de varsayılandan çıkacak.
 
 ### Görev tanım dosyası: uygulama sırası
 
-1. **Format, doğrulama ve binary çözücü.** `backend/src/mission/` ve
+1. **Format, doğrulama ve binary çözücü — tamamlandı (#26).** `backend/src/mission/` ve
    [MISSION_DEFINITION.md](MISSION_DEFINITION.md). Hatta henüz bağlı değil.
-2. **Depolama.** `telemetry_values` hypertable'ı ve writer.
+2. **Depolama.** `telemetry_values` hypertable'ı ve writer. Emre'nin vakti olunca.
 3. **Ingestion.** Çerçeveler çağrı işareti veya APID ile tanıma eşlenecek. Simülatör de aynı
    tanımla binary çerçeve üretecek.
 4. **Tanımdan türeyenler.** FDIR limitleri, komut politikası,
@@ -207,9 +226,8 @@ birlikte yapılmalı.
 ### Bekleyen kararlar
 
 1. Demo için hangi uydu? (2. maddedeki kriterlere göre birlikte seçebiliriz.)
-2. Compose profillerine geçelim mi? (Varsayılan kurulumda Grafana olmaz.)
-3. `asyncpg-stubs` dev bağımlılığı eklensin mi?
-4. **Mod sözlüğü.** Gerçek uyduların modları (`detumble` gibi) simülatörün 5 modundan
+2. `asyncpg-stubs` dev bağımlılığı eklensin mi?
+3. **Mod sözlüğü.** Gerçek uyduların modları (`detumble` gibi) simülatörün 5 modundan
    farklı olabilir.
    - Politika motoru ve `telemetry.mode` kolonu şu an bu 5 moda bağlı.
    - Tanım dosyasındaki `role = "mode"` enum'u bu sabit listeyi 3./4. adımda

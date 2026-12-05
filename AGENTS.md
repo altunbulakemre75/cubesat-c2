@@ -22,11 +22,19 @@ Bu dosya, Antigravity IDE'de çalışan Claude Sonnet 4.5 için workspace rehber
 
 ## Projenin Değer Önermesi
 
-Şu an piyasada üç seçenek var ve hepsi sorunlu:
+Şu an piyasadaki seçeneklerin her birinin bir bedeli var:
 
 1. **Ticari** (AGI STK, FreeFlyer) — pahalı, kapalı kaynak
 2. **OpenC3 COSMOS** — açık kaynak ama kurulum 2 gün sürüyor
-3. **El yapımı Python scriptleri** — her ekip tekrar yazıyor
+3. **Yamcs** — olgun ve açık kaynak (AGPL), ama Java tabanlı. Telemetri ve komut
+   tanımları XTCE ya da tablo dosyasıyla yapılıyor. AX.25/KISS, SatNOGS ve geçiş
+   planlaması hazır gelmiyor. En yakın rakip; fikir için okunur, kod alınmaz.
+4. **El yapımı Python scriptleri** — her ekip tekrar yazıyor
+
+**Hedef kitle:** kendi uydusunu işleten (ya da fırlatmaya hazırlanan) ekipler. Bu ekiplerin
+ihtiyacı komut, ACK, geçiş planlama, FDIR ve kendi paket tanımları. Başka uyduları dinleyen
+istasyonlar için SatNOGS ve topluluğun istasyon yazılımları zaten var (Doppler, rotator,
+çözme). Biz onların yerine geçmiyoruz, onları tamamlıyoruz.
 
 Bizi ayıran 8 şey:
 
@@ -35,8 +43,10 @@ Bizi ayıran 8 şey:
 3. Protokol soyutlama (AX.25, KISS, CCSDS, özel)
 4. İstatistiksel anomali tespiti (AI değil)
 5. Komut durum makinesi + idempotency
-6. FDIR entegre (otomatik safe mode)
-7. Edge operasyon (internet kesilse bile çalışır)
+6. FDIR entegre: uyarı üretir. Safe mode'a operatör karar verir; otomatik safe mode komutu
+   bilinçli olarak yok.
+7. Edge operasyon (internet kesilse bile çalışma): tasarlandı (`docs/MIMARI.md`), henüz
+   uygulanmadı. Dışarıya "var" denmez.
 8. Time-series DB (TimescaleDB)
 
 ---
