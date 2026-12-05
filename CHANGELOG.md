@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Fixes
+- **Commands sent from the UI reach the simulator.** A satellite with no orbit data at all
+  (no NORAD id, no TLE, no computed passes) is treated as always in contact, so its commands
+  are scheduled and transmitted right away. This covers the bundled simulator and a
+  satellite on a lab bench. Before, they stayed `pending` forever on a fresh install,
+  because there was no pass to schedule them onto. A satellite with a NORAD id or a TLE
+  still waits for a pass over an uplink-capable station.
+
 ### Mission definition files (v0.2, step 1 of 4)
 - **New format:** a per-satellite TOML format that describes downlink frame layouts. It
   supports:

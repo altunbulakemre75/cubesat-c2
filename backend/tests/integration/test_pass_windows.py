@@ -119,7 +119,31 @@ def test_operator_scheduled_command_is_not_held_to_a_window(db: Db, test_dsn: st
     assert js.published == ["commands.SAT1"]
 
 
+def test_satellite_without_orbit_data_is_transmitted_without_a_window(
+    db: Db, test_dsn: str,
+) -> None:
+    # SAT1 has no NORAD id, no TLE and no passes: a continuous link, like
+    # the bundled simulator. There is no window to miss.
+    cmd = _command(db, status="scheduled")
+
+    js = _run(test_dsn, lambda s: s._execute_once())
+
+    assert _row(db, cmd)["status"] == "sent"
+    assert js.published == ["commands.SAT1"]
+
+
 # ── Retry and LOS protection ─────────────────────────────────────────────────
+
+def test_timeout_on_a_continuous_link_retries_instead_of_waiting_for_a_pass(
+    db: Db, test_dsn: str,
+) -> None:
+    cmd = _command(db, status="sent", retry_count=0, sent_ago=timedelta(seconds=61))
+
+    _run(test_dsn, lambda s: s._timeout_once())
+
+    row = _row(db, cmd)
+    assert (row["status"], row["retry_count"]) == ("scheduled", 1)
+
 
 @pytest.mark.parametrize(("retry_count", "backoff_s"), [(0, 1), (1, 4), (2, 16)])
 def test_timeout_inside_the_window_retries_with_backoff(

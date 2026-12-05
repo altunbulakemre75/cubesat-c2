@@ -117,7 +117,7 @@ async def test_schedule_once_skips_if_no_pass_available():
         {"id": "c3", "satellite_id": "SAT3",
          "scheduled_at": None, "command_type": "ping", "priority": 5}
     ]
-    pool.conn.fetchval.return_value = None  # no upcoming pass
+    pool.conn.fetchval.return_value = None  # no upcoming pass, not a continuous link
 
     await sched._schedule_once()
 
