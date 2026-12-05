@@ -1,8 +1,20 @@
 """
-Statistical anomaly detector — z-score based, no ML dependencies.
+Statistical anomaly detector: flags sudden changes. No ML.
 
-Maintains a rolling window of recent values per (satellite, parameter).
-Raises warning at 2σ, critical at 3σ.
+Each tracked parameter keeps the steps between its recent consecutive
+samples, and a new step is scored against them:
+
+    z = |step - mean(steps)| / max(std(steps), MIN_STEP_STD[parameter])
+
+Scoring steps rather than levels is what keeps normal telemetry quiet. Orbit
+trends (battery charge, solar power) and thermal drift move in small,
+ordinary steps, while comparing levels with a rolling mean flags them all
+the time. A fault that changes a value suddenly stands out: a safe-mode
+battery drop, a failed solar panel, a sensor glitch. A slow drift past a
+safe value is FDIR's job (fixed limits in src/fdir/monitor.py).
+
+At 1 Hz even a 3σ threshold is crossed by ordinary Gaussian noise about ten
+times an hour per parameter, so the thresholds are 5σ and 8σ.
 """
 
 from __future__ import annotations
@@ -10,22 +22,38 @@ from __future__ import annotations
 import math
 import time
 from collections import OrderedDict, deque
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
-WINDOW_SIZE = 60          # number of recent values per parameter
-WARNING_THRESHOLD = 2.0   # z-score for warning
-CRITICAL_THRESHOLD = 3.0  # z-score for critical
+WINDOW_SIZE = 60          # recent steps kept per parameter
+MIN_BASELINE_STEPS = 10   # steps needed before a new one is scored
+WARNING_THRESHOLD = 5.0   # z-score for warning
+CRITICAL_THRESHOLD = 8.0  # z-score for critical
 # Hysteresis: an active anomaly is cleared once z drops below this. Lower
-# than WARNING_THRESHOLD so a parameter trembling around 2.0σ doesn't
-# bounce in and out of the alert panel.
-RECOVERY_THRESHOLD = 1.6
-# Time-based cooldown: even if z flaps across the recovery threshold (real
-# telemetry on a noisy parameter does), the same severity won't re-emit
-# within this window. Sustained faults still produce one heartbeat alert
-# per cooldown so the operator sees the fault is still ongoing.
+# than WARNING_THRESHOLD so a parameter trembling around the threshold
+# doesn't bounce in and out of the alert panel.
+RECOVERY_THRESHOLD = 4.0
+# The same severity isn't emitted twice for a parameter within this window,
+# even if the value recovers in between. Measured in telemetry time when
+# packets carry a timestamp.
 EMIT_COOLDOWN_S = 300.0   # 5 minutes
+# Samples further apart than this aren't compared: the last sample of one
+# pass and the first of the next are minutes apart, and the value has moved.
+MAX_STEP_GAP_S = 300.0
 MAX_TRACKED_KEYS = 1000   # LRU cap: max (satellite, parameter) pairs tracked
+
+# The smallest step noise we believe in, roughly the sensor resolution. A flat
+# or clamped signal (a steady reading, solar power through eclipse) has no
+# step noise at all; without a floor its first ordinary wiggle would score
+# as infinitely unlikely.
+MIN_STEP_STD: dict[str, float] = {
+    "battery_voltage_v": 0.01,    # V
+    "temperature_obcs_c": 0.1,    # °C
+    "temperature_eps_c": 0.1,     # °C
+    "solar_power_w": 0.1,         # W
+    "rssi_dbm": 1.0,              # dB
+}
 
 _SEVERITY_RANK = {None: 0, "warning": 1, "critical": 2}
 
@@ -41,41 +69,46 @@ class AnomalyEvent:
 
 
 class ParameterStats:
-    """Online mean + variance using Welford's algorithm."""
+    """The recent sample-to-sample steps of one parameter."""
 
-    def __init__(self, maxlen: int = WINDOW_SIZE) -> None:
-        self._window: deque[float] = deque(maxlen=maxlen)
+    def __init__(self, min_std: float, maxlen: int = WINDOW_SIZE) -> None:
+        self._steps: deque[float] = deque(maxlen=maxlen)
+        self._min_std = min_std
+        self._last: tuple[float, float | None] | None = None   # (value, timestamp)
 
-    def push(self, value: float) -> float | None:
-        """
-        Add a value. Returns z-score if enough data, else None.
+    def push(self, value: float, at: float | None = None) -> float | None:
+        """Add a sample taken at `at` (seconds). Return the z-score of its
+        step, or None while there is nothing to compare it with."""
+        if not math.isfinite(value):
+            # A decoding error, not a reading. Skipping it keeps the last good
+            # value as the reference for the next step.
+            return None
+        last, self._last = self._last, (value, at)
+        if last is None or _is_gap(last[1], at):
+            return None
 
-        When actual std is below the min_std floor (baseline has no noise),
-        the returned z-score is capped so a single modest deviation doesn't
-        spike to "critical" just because we divided by the synthetic floor.
-        """
-        if len(self._window) >= 2:
-            mean = sum(self._window) / len(self._window)
-            variance = sum((x - mean) ** 2 for x in self._window) / len(self._window)
-            std = math.sqrt(variance)
-            # Floor prevents /0 on perfectly constant baselines. We scale it
-            # with |mean| to be units-aware (1% of the nominal value).
-            min_std = max(0.001, 0.01 * abs(mean)) if mean != 0 else 0.001
-            effective_std = max(std, min_std)
-            z = abs(value - mean) / effective_std
-            # If the baseline was nearly constant (actual std << floor), we
-            # don't yet trust the variance estimate. Cap z below the critical
-            # threshold so the detector waits for real noise to accumulate.
-            if std < min_std * 0.5:
-                z = min(z, CRITICAL_THRESHOLD - 0.01)
-        else:
-            z = None
-        self._window.append(value)
+        step = value - last[0]
+        if len(self._steps) < MIN_BASELINE_STEPS:
+            self._steps.append(step)
+            return None
+
+        n = len(self._steps)
+        mean = sum(self._steps) / n
+        std = math.sqrt(sum((s - mean) ** 2 for s in self._steps) / n)
+        std = max(std, self._min_std)
+        z = abs(step - mean) / std
+        # An alerting step joins the baseline clipped to the warning bound: a
+        # single glitch can't inflate the noise estimate enough to hide the
+        # next minute's faults, but a lasting rise in noise is still absorbed.
+        bound = WARNING_THRESHOLD * std
+        self._steps.append(mean + max(-bound, min(bound, step - mean)))
         return z
 
-    @property
-    def has_baseline(self) -> bool:
-        return len(self._window) >= 10  # need at least 10 points for a meaningful baseline
+
+def _is_gap(previous: float | None, at: float | None) -> bool:
+    if previous is None or at is None:
+        return False
+    return at < previous or at - previous > MAX_STEP_GAP_S
 
 
 class AnomalyDetector:
@@ -84,36 +117,38 @@ class AnomalyDetector:
     Thread-safe within a single asyncio event loop.
     """
 
-    _TRACKED_PARAMS = (
-        "battery_voltage_v",
-        "temperature_obcs_c",
-        "temperature_eps_c",
-        "solar_power_w",
-        "rssi_dbm",
-    )
+    _TRACKED_PARAMS = tuple(MIN_STEP_STD)
 
     def __init__(self, emit_cooldown_s: float = EMIT_COOLDOWN_S) -> None:
         # LRU-ordered dict so oldest-seen keys drop when MAX_TRACKED_KEYS exceeded.
         # key: (satellite_id, parameter) → ParameterStats
         self._stats: OrderedDict[tuple[str, str], ParameterStats] = OrderedDict()
-        # Active anomaly state per (sat, param). Without this we'd emit a
-        # fresh event every telemetry packet while a sustained fault holds
-        # the value above threshold, which floods the operator alert panel.
+        # Active anomaly severity per (sat, param). A step that stays in the
+        # same band (e.g. a glitch and the step back from it) emits once.
         self._active: dict[tuple[str, str], str] = {}
-        # Last-emit time per (sat, param, severity). Survives recovery so
-        # a flapping value (z bouncing across the recovery threshold) still
-        # gets debounced to one alert per cooldown.
-        self._last_emit: dict[tuple[str, str], tuple[str, float]] = {}
-        # Cooldown is configurable so tests can run with 0 (synchronous
-        # recovery+retrip should still emit). Production stays at the 5-min
-        # default which suppresses noisy flapping.
+        # Last emit time per (sat, param, severity). Keyed by severity so a
+        # value alternating between warning and critical can't re-emit on
+        # every switch; kept through recovery so a flapping value is
+        # debounced too.
+        self._last_emit: dict[tuple[str, str, str], float] = {}
+        # Configurable so tests can disable it.
         self._cooldown = emit_cooldown_s
 
-    def feed(self, satellite_id: str, params: dict[str, float]) -> list[AnomalyEvent]:
+    def feed(
+        self,
+        satellite_id: str,
+        params: Mapping[str, float | None],
+        at: datetime | None = None,
+    ) -> list[AnomalyEvent]:
         """
-        Feed telemetry parameters for one satellite.
-        Returns any anomaly events detected for this packet.
+        Feed one telemetry packet and return the anomalies it raises.
+
+        `at` is the packet's timestamp. With it, samples across a gap aren't
+        compared and the cooldown runs in telemetry time, so a replayed pass
+        is judged as it happened. Pass it consistently for a satellite.
         """
+        ts = at.timestamp() if at is not None else None
+        now = ts if ts is not None else time.monotonic()
         events: list[AnomalyEvent] = []
 
         for param in self._TRACKED_PARAMS:
@@ -122,18 +157,16 @@ class AnomalyDetector:
                 continue
 
             key = (satellite_id, param)
-            if key in self._stats:
-                self._stats.move_to_end(key)  # bump freshness
-            else:
-                self._stats[key] = ParameterStats()
-                # Evict oldest entries when over the cap
+            stats = self._stats.get(key)
+            if stats is None:
+                stats = self._stats[key] = ParameterStats(MIN_STEP_STD[param])
                 while len(self._stats) > MAX_TRACKED_KEYS:
-                    self._stats.popitem(last=False)
+                    self._forget(next(iter(self._stats)))
+            else:
+                self._stats.move_to_end(key)  # bump freshness
 
-            stats = self._stats[key]
-            z = stats.push(value)
-
-            if z is None or not stats.has_baseline:
+            z = stats.push(value, ts)
+            if z is None:
                 continue
 
             # Recovery: clear active state once we drop comfortably back into
@@ -151,44 +184,32 @@ class AnomalyDetector:
                 # but also don't clear the active state — hysteresis band.
                 continue
 
-            active = self._active.get(key)
-            now = time.monotonic()
             band_rank = _SEVERITY_RANK[band]
-            active_rank = _SEVERITY_RANK[active]
+            active_rank = _SEVERITY_RANK[self._active.get(key)]
+            last = self._last_emit.get((satellite_id, param, band))
+            in_cooldown = last is not None and (now - last) < self._cooldown
 
-            # Cooldown: the same severity emitted recently for this key
-            # suppresses re-emit, even after a recovery clear (otherwise
-            # noise that flaps across the recovery threshold would re-emit
-            # every cycle).
-            last = self._last_emit.get(key)
-            in_cooldown = (
-                last is not None
-                and last[0] == band
-                and (now - last[1]) < self._cooldown
-            )
-
-            should_emit = False
             if band_rank > active_rank:
                 # Escalation: None→warning, None→critical, warning→critical.
-                # Skip if the same band already emitted within cooldown
-                # (real-world flap) — otherwise emit.
-                if not in_cooldown:
-                    should_emit = True
                 self._active[key] = band
-            elif band_rank == active_rank:
-                # Same band as the active state — heartbeat after cooldown.
-                if not in_cooldown:
-                    should_emit = True
-            # band_rank < active_rank: de-escalation, stay silent, keep active.
+            elif band_rank < active_rank:
+                continue   # de-escalation: stay silent, keep active
+            if in_cooldown:
+                continue
 
-            if should_emit:
-                events.append(AnomalyEvent(
-                    satellite_id=satellite_id,
-                    parameter=param,
-                    value=round(value, 4),
-                    z_score=round(z, 3),
-                    severity=band,
-                ))
-                self._last_emit[key] = (band, now)
+            events.append(AnomalyEvent(
+                satellite_id=satellite_id,
+                parameter=param,
+                value=round(value, 4),
+                z_score=round(z, 3),
+                severity=band,
+            ))
+            self._last_emit[(satellite_id, param, band)] = now
 
         return events
+
+    def _forget(self, key: tuple[str, str]) -> None:
+        self._stats.pop(key, None)
+        self._active.pop(key, None)
+        for band in ("warning", "critical"):
+            self._last_emit.pop((*key, band), None)

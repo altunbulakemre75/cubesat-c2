@@ -330,7 +330,7 @@ function AnomaliesTab({ satelliteId }: { satelliteId: string }) {
               <td className="py-2 pr-4">
                 <span
                   className={clsx(
-                    a.z_score > 3 ? 'text-red-400' : 'text-yellow-400',
+                    a.severity === 'critical' ? 'text-red-400' : 'text-yellow-400',
                   )}
                 >
                   {a.z_score.toFixed(2)}σ

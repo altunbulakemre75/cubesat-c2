@@ -1,316 +1,330 @@
+"""
+AnomalyDetector flags sudden changes, not drift.
+
+v0.1.1 compared each value with the mean of its last 60 values at 2σ/3σ. On
+the bundled simulator that raised hundreds of alerts per hour on perfectly
+normal data:
+- temperatures drift;
+- battery voltage and solar power follow the orbit;
+- solar power sits at 0 W through eclipse;
+- and at 1 Hz a 2σ threshold is crossed by ~5% of ordinary samples anyway.
+
+The detector now scores the step from the previous sample against the
+parameter's recent step noise. Trends and drift move in small, ordinary
+steps; a fault that changes a value suddenly does not. A slow drift past a
+safe value is FDIR's job (fixed limits in src/fdir/monitor.py).
+"""
+
+from __future__ import annotations
+
+import math
 import random
+from collections.abc import Iterable, Iterator
+from datetime import UTC, datetime, timedelta
 
-from src.anomaly.detector import AnomalyDetector
+import pytest
 
-_RNG = random.Random(42)
+from src.anomaly.detector import (
+    CRITICAL_THRESHOLD,
+    EMIT_COOLDOWN_S,
+    MAX_STEP_GAP_S,
+    MAX_TRACKED_KEYS,
+    WARNING_THRESHOLD,
+    AnomalyDetector,
+    AnomalyEvent,
+)
 
-
-def _noisy_baseline(center: float, noise: float, n: int = 30) -> list[float]:
-    """Realistic baseline with Gaussian noise."""
-    return [center + _RNG.gauss(0, noise) for _ in range(n)]
-
-
-def _feed_n(detector, sat_id, param, values):
-    events = []
-    for v in values:
-        events.extend(detector.feed(sat_id, {param: v}))
-    return events
-
-
-def test_no_anomaly_during_baseline_buildup():
-    det = AnomalyDetector()
-    # Fewer than 10 values → has_baseline is False → no events
-    events = _feed_n(det, "SAT1", "battery_voltage_v", [3.9] * 9)
-    assert events == []
+_T0 = datetime(2026, 1, 1, tzinfo=UTC)
 
 
-def test_normal_values_within_noise_produce_no_anomaly():
-    det = AnomalyDetector()
-    baseline = _noisy_baseline(3.9, noise=0.05, n=30)  # ±50mV realistic noise
-    _feed_n(det, "SAT1", "battery_voltage_v", baseline)
-    # Values within 1σ of baseline should not trigger
-    normal = [3.9 + _RNG.gauss(0, 0.03) for _ in range(10)]
-    events = _feed_n(det, "SAT1", "battery_voltage_v", normal)
-    # May get occasional warning but not critical for values within ~1σ
-    critical = [e for e in events if e.severity == "critical"]
-    assert len(critical) == 0
+class _Link:
+    """One satellite's downlink: packets one second apart."""
+
+    def __init__(self, det: AnomalyDetector | None = None, sat: str = "SAT1") -> None:
+        self.det = det if det is not None else AnomalyDetector()
+        self.sat = sat
+        self.t = _T0
+
+    def send(self, params: dict[str, float]) -> list[AnomalyEvent]:
+        self.t += timedelta(seconds=1)
+        return self.det.feed(self.sat, params, at=self.t)
+
+    def series(self, param: str, values: Iterable[float]) -> list[AnomalyEvent]:
+        events: list[AnomalyEvent] = []
+        for v in values:
+            events += self.send({param: v})
+        return events
+
+    def pause(self, seconds: float) -> None:
+        self.t += timedelta(seconds=seconds)
 
 
-def test_extreme_outlier_triggers_critical():
-    det = AnomalyDetector()
-    baseline = _noisy_baseline(3.9, noise=0.05, n=30)
-    _feed_n(det, "SAT1", "battery_voltage_v", baseline)
-    # 99.0V is thousands of σ away
-    events = det.feed("SAT1", {"battery_voltage_v": 99.0})
-    assert any(e.severity == "critical" for e in events)
-
-
-def test_moderate_outlier_triggers_warning_or_critical():
-    det = AnomalyDetector()
-    baseline = _noisy_baseline(25.0, noise=0.3, n=30)  # ±0.3°C noise
-    _feed_n(det, "SAT1", "temperature_obcs_c", baseline)
-    # Value 5σ away from mean=25: 25 + 5*0.3 = 26.5
-    events = det.feed("SAT1", {"temperature_obcs_c": 26.5})
-    assert any(e.severity in ("warning", "critical") for e in events)
-
-
-def test_different_satellites_tracked_independently():
-    det = AnomalyDetector()
-    baseline = _noisy_baseline(3.9, noise=0.05, n=30)
-    _feed_n(det, "SAT1", "battery_voltage_v", baseline)
-    _feed_n(det, "SAT2", "battery_voltage_v", list(baseline))
-
-    events_sat1 = det.feed("SAT1", {"battery_voltage_v": 99.0})
-    events_sat2 = det.feed("SAT2", {"battery_voltage_v": 3.9})
-
-    assert any(e.satellite_id == "SAT1" for e in events_sat1)
-    assert all(e.satellite_id != "SAT2" for e in events_sat2)
-
-
-def test_anomaly_event_has_correct_fields():
-    det = AnomalyDetector()
-    baseline = _noisy_baseline(3.9, noise=0.05, n=30)
-    _feed_n(det, "SAT1", "battery_voltage_v", baseline)
-    events = det.feed("SAT1", {"battery_voltage_v": 99.0})
-    assert events
-    e = events[0]
-    assert e.satellite_id == "SAT1"
-    assert e.parameter == "battery_voltage_v"
-    assert e.value == 99.0
-    assert e.z_score > 0
-    assert e.detected_at is not None
-
-
-def test_multiple_parameters_checked_per_packet():
-    det = AnomalyDetector()
-    for _ in range(30):
-        det.feed("SAT1", {
-            "battery_voltage_v": 3.9 + _RNG.gauss(0, 0.05),
-            "temperature_obcs_c": 25.0 + _RNG.gauss(0, 0.3),
-            "solar_power_w": 2.5 + _RNG.gauss(0, 0.1),
-        })
-
-    events = det.feed("SAT1", {
-        "battery_voltage_v": 99.0,
-        "temperature_obcs_c": 999.0,
-        "solar_power_w": 2.5,
-    })
-    affected = {e.parameter for e in events}
-    assert "battery_voltage_v" in affected
-    assert "temperature_obcs_c" in affected
-    assert "solar_power_w" not in affected
-
-
-# ─────────────────────────────────────────────────────────────────────
-# Debounce / escalation / recovery — fixes the "flooded alerts" bug
-# where a sustained fault produced one alert per telemetry packet.
-#
-# These tests use a deterministic per-test RNG so they don't depend on
-# the test execution order (the module-level _RNG above is shared).
-# ─────────────────────────────────────────────────────────────────────
-
-def _local_baseline(rng_seed: int, center: float, noise: float, n: int = 30) -> list[float]:
-    rng = random.Random(rng_seed)
+def _noisy(seed: int, center: float, noise: float, n: int) -> list[float]:
+    rng = random.Random(seed)
     return [center + rng.gauss(0, noise) for _ in range(n)]
 
 
-def test_sustained_critical_fault_emits_single_event():
-    """While a parameter stays in the critical band, only the first packet
-    emits. The next 9 must stay silent — no flood."""
+def _walk(seed: int, start: float, step: float, n: int) -> list[float]:
+    rng = random.Random(seed)
+    values, v = [], start
+    for _ in range(n):
+        v += rng.gauss(0, step)
+        values.append(v)
+    return values
+
+
+def _quiet(n: int, low: float = 20.0, high: float = 20.1) -> list[float]:
+    """Steps of exactly ±0.1 (std 0.1), ending on `low`. n must be even."""
+    return [high if i % 2 == 0 else low for i in range(n)]
+
+
+def _simulator_like(seed: int, seconds: int) -> Iterator[dict[str, float]]:
+    """Normal telemetry shaped like simulator/src/satellite.py."""
+    rng = random.Random(seed)
+    obcs, eps = 24.0, 20.0
+    for s in range(seconds):
+        phase = 2 * math.pi * s / 5400            # 90-minute orbit
+        obcs += rng.gauss(0, 0.4)                 # thermal drift (random walk)
+        eps += rng.gauss(0, 0.3)
+        yield {
+            "battery_voltage_v": round(3.9 + 0.15 * math.sin(phase) + rng.gauss(0, 0.01), 3),
+            "temperature_obcs_c": round(obcs, 2),
+            "temperature_eps_c": round(eps, 2),
+            "solar_power_w": round(max(0.0, 5 * math.sin(phase) + rng.gauss(0, 0.1)), 3),
+            "rssi_dbm": round(rng.uniform(-120, -80), 1),
+        }
+
+
+# ── Normal telemetry stays quiet ─────────────────────────────────────────────
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_a_normal_orbit_raises_no_alerts(seed: int) -> None:
+    # One orbit and a bit: charge/discharge, eclipse in and out, drifting
+    # temperatures, RSSI spread over 40 dB. v0.1.1 raised 220-270 alerts
+    # here. Noise tails still cross 5σ now and then: over 200 seeds, 86% of
+    # orbits raised none and none raised more than two.
+    link = _Link()
+    events = [e for p in _simulator_like(seed, 6000) for e in link.send(p)]
+    assert len(events) <= 2, events
+
+
+def test_drifting_temperature_is_not_an_anomaly() -> None:
+    link = _Link()
+    assert link.series("temperature_obcs_c", _walk(11, 25.0, 0.4, 1800)) == []
+
+
+def test_solar_power_coming_out_of_eclipse_is_not_an_anomaly() -> None:
+    # 0 W exactly through eclipse (no step noise at all), then sunrise noise.
+    link = _Link()
+    eclipse = [0.0] * 600
+    sunrise = [max(0.0, 0.002 * i + g) for i, g in enumerate(_noisy(12, 0.0, 0.1, 300))]
+    assert link.series("solar_power_w", eclipse + sunrise) == []
+
+
+# ── Sudden changes are flagged ───────────────────────────────────────────────
+
+def test_safe_mode_battery_drop_is_critical() -> None:
+    link = _Link()
+    link.series("battery_voltage_v", _noisy(21, 3.9, 0.01, 60))
+    events = link.send({"battery_voltage_v": 3.7})
+    assert [e.severity for e in events] == ["critical"]
+
+
+def test_sudden_step_in_a_drifting_temperature_is_critical() -> None:
+    link = _Link()
+    walk = _walk(22, 25.0, 0.4, 120)
+    link.series("temperature_obcs_c", walk)
+    events = link.send({"temperature_obcs_c": walk[-1] + 5.0})
+    assert [e.severity for e in events] == ["critical"]
+
+
+def test_failed_solar_panel_is_critical() -> None:
+    link = _Link()
+    link.series("solar_power_w", _noisy(23, 5.0, 0.1, 60))
+    events = link.send({"solar_power_w": 0.0})
+    assert [e.severity for e in events] == ["critical"]
+
+
+@pytest.mark.parametrize("glitch", [0.0, 12.0])
+def test_sensor_glitch_is_critical(glitch: float) -> None:
+    link = _Link()
+    link.series("battery_voltage_v", _noisy(24, 3.9, 0.01, 60))
+    events = link.send({"battery_voltage_v": glitch})
+    assert [e.severity for e in events] == ["critical"]
+
+
+def test_moderate_step_is_a_warning() -> None:
+    link = _Link()
+    link.series("temperature_obcs_c", _quiet(60))                    # step std 0.1
+    events = link.send({"temperature_obcs_c": 20.0 + 0.65})          # 6.5σ
+    assert [e.severity for e in events] == ["warning"]
+    assert WARNING_THRESHOLD <= events[0].z_score < CRITICAL_THRESHOLD
+
+
+def test_event_fields() -> None:
+    link = _Link(sat="CUBESAT2")
+    link.series("battery_voltage_v", _noisy(25, 3.9, 0.01, 60))
+    (event,) = link.send({"battery_voltage_v": 0.0})
+    assert event.satellite_id == "CUBESAT2"
+    assert event.parameter == "battery_voltage_v"
+    assert event.value == 0.0
+    assert event.z_score >= CRITICAL_THRESHOLD
+    assert event.severity == "critical"
+    assert event.detected_at.tzinfo is not None
+
+
+def test_each_parameter_is_scored_on_its_own() -> None:
+    link = _Link()
+    rng = random.Random(26)
+    for _ in range(60):
+        link.send({
+            "battery_voltage_v": 3.9 + rng.gauss(0, 0.01),
+            "temperature_obcs_c": 25.0 + rng.gauss(0, 0.3),
+            "solar_power_w": 2.5 + rng.gauss(0, 0.1),
+        })
+    events = link.send({
+        "battery_voltage_v": 0.0, "temperature_obcs_c": 90.0, "solar_power_w": 2.5,
+    })
+    assert {e.parameter for e in events} == {"battery_voltage_v", "temperature_obcs_c"}
+
+
+def test_satellites_are_scored_independently() -> None:
     det = AnomalyDetector()
-    baseline = _local_baseline(101, 25.0, 0.3, 30)
-    _feed_n(det, "SAT1", "temperature_obcs_c", baseline)
+    sat1, sat2 = _Link(det, "SAT1"), _Link(det, "SAT2")
+    baseline = _noisy(27, 3.9, 0.01, 60)
+    sat1.series("battery_voltage_v", baseline)
+    sat2.series("battery_voltage_v", baseline)
 
-    fault_value = 25.0 + 8 * 0.3  # comfortably critical
-    first = det.feed("SAT1", {"temperature_obcs_c": fault_value})
-    assert any(e.severity == "critical" for e in first)
-
-    follow_ups = []
-    for _ in range(9):
-        follow_ups.extend(det.feed("SAT1", {"temperature_obcs_c": fault_value}))
-    assert follow_ups == []
+    assert sat1.send({"battery_voltage_v": 0.0})
+    assert sat2.send({"battery_voltage_v": baseline[-1]}) == []
+    # SAT1's cooldown doesn't silence SAT2.
+    assert [e.satellite_id for e in sat2.send({"battery_voltage_v": 0.0})] == ["SAT2"]
 
 
-def test_warning_then_critical_emits_escalation():
-    """A warning-level value followed by a critical-level value must emit
-    BOTH events — the operator needs to know it got worse."""
+# ── One alert per event ──────────────────────────────────────────────────────
+
+def test_lasting_shift_emits_one_alert() -> None:
+    link = _Link()
+    link.series("battery_voltage_v", _noisy(31, 3.9, 0.01, 60))
+    events = link.series("battery_voltage_v", _noisy(32, 3.7, 0.01, 120))
+    assert [e.severity for e in events] == ["critical"]
+
+
+def test_glitch_and_return_emit_one_alert() -> None:
+    link = _Link()
+    baseline = _noisy(33, 3.9, 0.01, 60)
+    link.series("battery_voltage_v", baseline)
+    events = link.series("battery_voltage_v", [0.0, baseline[-1]])
+    assert [e.severity for e in events] == ["critical"]
+
+
+def test_warning_then_critical_escalates() -> None:
+    link = _Link()
+    link.series("temperature_obcs_c", _quiet(60))
+    warning = link.send({"temperature_obcs_c": 20.65})               # +6.5σ
+    critical = link.send({"temperature_obcs_c": 22.0})               # +1.35 more
+    assert [e.severity for e in warning] == ["warning"]
+    assert [e.severity for e in critical] == ["critical"]
+
+
+def test_de_escalation_is_silent() -> None:
+    link = _Link()
+    link.series("temperature_obcs_c", _quiet(60))
+    critical = link.send({"temperature_obcs_c": 22.0})
+    then_warning = link.send({"temperature_obcs_c": 21.35})
+    assert [e.severity for e in critical] == ["critical"]
+    assert then_warning == []
+
+
+def test_alternating_severities_stay_within_the_cooldown() -> None:
+    # v0.1.1 remembered only the last severity emitted, so a value that
+    # alternated between warning and critical re-emitted on every switch.
+    link = _Link()
+    events: list[AnomalyEvent] = []
+    for jump in (0.65, 1.2, 0.65, 1.2):                              # 6.5σ, 12σ, ...
+        events += link.series("temperature_obcs_c", _quiet(60))
+        events += link.series("temperature_obcs_c", [20.0 + jump, 20.0])
+    assert link.t - _T0 < timedelta(seconds=EMIT_COOLDOWN_S)
+    assert [e.severity for e in events] == ["warning", "critical"]
+
+
+def test_a_new_event_after_the_cooldown_alerts_again() -> None:
+    link = _Link()
+    link.series("temperature_obcs_c", _quiet(60))
+    first = link.series("temperature_obcs_c", [22.0, 20.0])
+    link.series("temperature_obcs_c", _quiet(int(EMIT_COOLDOWN_S)))
+    second = link.series("temperature_obcs_c", [22.0, 20.0])
+    assert [e.severity for e in first] == ["critical"]
+    assert [e.severity for e in second] == ["critical"]
+
+
+# ── The baseline survives glitches and adapts to real change ─────────────────
+
+def test_a_glitch_does_not_blind_the_detector() -> None:
+    link = _Link(AnomalyDetector(emit_cooldown_s=0.0))
+    baseline = _noisy(41, 3.9, 0.01, 60)
+    link.series("battery_voltage_v", baseline)
+    link.series("battery_voltage_v", [0.0, baseline[-1]])            # glitch
+    link.series("battery_voltage_v", _noisy(42, 3.9, 0.01, 10))
+    events = link.send({"battery_voltage_v": 3.7})                   # safe mode drop
+    assert [e.severity for e in events] == ["critical"]
+
+
+def test_a_lasting_rise_in_noise_becomes_the_new_baseline() -> None:
+    link = _Link(AnomalyDetector(emit_cooldown_s=0.0))
+    link.series("battery_voltage_v", _noisy(43, 3.9, 0.01, 60))
+    noisier = _noisy(44, 3.9, 0.1, 400)
+    link.series("battery_voltage_v", noisier[:300])                 # alerts at first
+    assert link.series("battery_voltage_v", noisier[300:]) == []
+
+
+def test_flat_baseline_uses_the_parameter_noise_floor() -> None:
+    # A perfectly steady reading has zero step noise; the floor (10 mV for
+    # battery voltage) keeps an ordinary wiggle from scoring infinity.
+    link = _Link()
+    link.series("battery_voltage_v", [3.9] * 30)
+    assert link.send({"battery_voltage_v": 3.939}) == []             # 3.9σ of the floor
+
+
+# ── Gaps and bad values ──────────────────────────────────────────────────────
+
+def test_samples_across_a_gap_are_not_compared() -> None:
+    # The last sample of one pass and the first of the next are 90 minutes
+    # apart; the temperature has moved, and that isn't a sudden change.
+    link = _Link()
+    link.series("temperature_obcs_c", _quiet(60))
+    link.pause(MAX_STEP_GAP_S + 5400)
+    assert link.send({"temperature_obcs_c": 35.0}) == []
+    # The step baseline is kept, so the next pass is scored right away.
+    assert [e.severity for e in link.send({"temperature_obcs_c": 40.0})] == ["critical"]
+
+
+def test_no_alerts_before_a_baseline_exists() -> None:
+    link = _Link()
+    assert link.series("battery_voltage_v", [3.9] * 9 + [0.0]) == []
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_values_are_skipped(bad: float) -> None:
+    link = _Link()
+    baseline = _noisy(51, 3.9, 0.01, 60)
+    link.series("battery_voltage_v", baseline)
+    assert link.send({"battery_voltage_v": bad}) == []
+    # The bad value didn't become the reference for the next step...
+    assert link.send({"battery_voltage_v": baseline[-1]}) == []
+    # ...and a real fault is still caught.
+    assert [e.severity for e in link.send({"battery_voltage_v": 3.7})] == ["critical"]
+
+
+def test_unknown_and_missing_parameters_are_ignored() -> None:
     det = AnomalyDetector()
-    baseline = _local_baseline(102, 25.0, 0.3, 30)
-    _feed_n(det, "SAT1", "temperature_obcs_c", baseline)
-
-    warning_val = 25.0 + 2.7 * 0.3   # ~2.7σ → warning
-    critical_val = 25.0 + 8 * 0.3    # 8σ → critical
-
-    w = det.feed("SAT1", {"temperature_obcs_c": warning_val})
-    c = det.feed("SAT1", {"temperature_obcs_c": critical_val})
-    assert any(e.severity == "warning" for e in w), f"expected warning, got {w}"
-    assert any(e.severity == "critical" for e in c), f"expected critical, got {c}"
+    assert det.feed("SAT1", {}) == []
+    assert det.feed("SAT1", {"some_unknown_field": 99999.0}) == []
+    assert det.feed("SAT1", {"battery_voltage_v": None}) == []
 
 
-def test_recovered_then_re_excursion_emits_again():
-    """After the value returns to normal AND drops below the recovery
-    threshold, a subsequent excursion must produce a fresh alert.
-    Pass cooldown=0 so the synchronous recovery+retrip in the test isn't
-    suppressed by the 5-min production cooldown."""
-    det = AnomalyDetector(emit_cooldown_s=0.0)
-    baseline = _local_baseline(103, 25.0, 0.3, 30)
-    _feed_n(det, "SAT1", "temperature_obcs_c", baseline)
-
-    fault = 25.0 + 8 * 0.3
-    first = det.feed("SAT1", {"temperature_obcs_c": fault})
-    assert any(e.severity == "critical" for e in first)
-
-    # Return to baseline for several packets — clears the active state.
-    for _ in range(20):
-        det.feed("SAT1", {"temperature_obcs_c": 25.0})
-
-    second = det.feed("SAT1", {"temperature_obcs_c": fault})
-    assert any(e.severity == "critical" for e in second)
-
-
-def test_de_escalation_is_silent():
-    """Once critical fires, dropping back to merely-warning must NOT emit a
-    duplicate warning (would just be noise)."""
+def test_tracked_keys_are_capped() -> None:
     det = AnomalyDetector()
-    baseline = _local_baseline(104, 25.0, 0.3, 30)
-    _feed_n(det, "SAT1", "temperature_obcs_c", baseline)
-
-    crit = det.feed("SAT1", {"temperature_obcs_c": 25.0 + 8 * 0.3})
-    warn = det.feed("SAT1", {"temperature_obcs_c": 25.0 + 2.5 * 0.3})
-    assert any(e.severity == "critical" for e in crit)
-    assert warn == []
-
-
-# ─────────────────────────────────────────────────────────────────────
-# Edge cases — exact boundaries, NaN/Inf, empty inputs, LRU eviction.
-# These are the ones least likely to be exercised by happy-path code.
-# ─────────────────────────────────────────────────────────────────────
-
-def test_nan_value_does_not_crash_or_emit():
-    det = AnomalyDetector()
-    baseline = _local_baseline(201, 25.0, 0.3, 30)
-    _feed_n(det, "SAT1", "temperature_obcs_c", baseline)
-    events = det.feed("SAT1", {"temperature_obcs_c": float("nan")})
-    # NaN compared to anything is False; whatever happens, MUST NOT crash
-    # and MUST NOT emit a "critical" event with garbage z-score.
-    for e in events:
-        assert not (isinstance(e.z_score, float) and e.z_score != e.z_score), \
-            f"emitted event with NaN z-score: {e}"
-
-
-def test_inf_value_does_not_crash():
-    det = AnomalyDetector()
-    baseline = _local_baseline(202, 25.0, 0.3, 30)
-    _feed_n(det, "SAT1", "temperature_obcs_c", baseline)
-    # Should not raise OverflowError or ZeroDivisionError.
-    det.feed("SAT1", {"temperature_obcs_c": float("inf")})
-
-
-def test_negative_outlier_triggers_alert():
-    """Battery suddenly reads 0V (sensor short, depleted). Must alert."""
-    det = AnomalyDetector()
-    baseline = _local_baseline(203, 3.9, 0.05, 30)
-    _feed_n(det, "SAT1", "battery_voltage_v", baseline)
-    events = det.feed("SAT1", {"battery_voltage_v": 0.0})
-    assert any(e.severity == "critical" for e in events)
-
-
-def test_constant_baseline_uses_min_std_floor():
-    """Perfectly constant baseline (std=0) would divide by zero. Floor
-    must clamp the divisor, and the cap must keep z below critical so we
-    don't fire a fake alert just because variance hadn't accumulated."""
-    det = AnomalyDetector()
-    # 30 identical readings — actual std is exactly 0
-    _feed_n(det, "SAT1", "battery_voltage_v", [3.9] * 30)
-    # A 1% deviation from mean. Should NOT flip to critical.
-    events = det.feed("SAT1", {"battery_voltage_v": 3.939})
-    crits = [e for e in events if e.severity == "critical"]
-    assert crits == [], f"unexpected critical on constant baseline: {crits}"
-
-
-def test_lru_eviction_caps_memory():
-    """MAX_TRACKED_KEYS=1000 default. Past that, oldest (sat,param) drops."""
-    from src.anomaly.detector import MAX_TRACKED_KEYS
-    det = AnomalyDetector()
-    # Generate 1010 distinct (sat, param) keys
     for i in range(MAX_TRACKED_KEYS + 10):
         det.feed(f"SAT{i}", {"battery_voltage_v": 3.9})
     assert len(det._stats) == MAX_TRACKED_KEYS
-
-
-def test_empty_params_dict_no_crash():
-    det = AnomalyDetector()
-    events = det.feed("SAT1", {})
-    assert events == []
-
-
-def test_unknown_param_in_dict_ignored():
-    """Only TRACKED_PARAMS are watched. Extra keys must not crash."""
-    det = AnomalyDetector()
-    events = det.feed("SAT1", {"some_random_unknown_field": 99999.0})
-    assert events == []
-
-
-def test_z_score_just_above_warning_threshold_fires():
-    """Using a value that produces z ≈ 2.1σ (strictly above threshold) to
-    avoid float-precision flakiness right at the boundary. A value
-    meaningfully above WARNING but below CRITICAL must fire warning."""
-    det = AnomalyDetector(emit_cooldown_s=0.0)
-    baseline = [10.0 + (0.1 if i % 2 else -0.1) for i in range(30)]
-    _feed_n(det, "SAT1", "battery_voltage_v", baseline)
-    # min_std floor = 0.01*10 = 0.1; value 2.5σ above mean
-    events = det.feed("SAT1", {"battery_voltage_v": 10.25})
-    assert any(e.severity == "warning" for e in events), \
-        f"warning expected, got {events}"
-
-
-def test_concurrent_satellites_independent_state():
-    """A noisy SAT1 must not affect SAT2's debounce state."""
-    det = AnomalyDetector()
-    baseline = _local_baseline(204, 25.0, 0.3, 30)
-    _feed_n(det, "SAT1", "temperature_obcs_c", baseline)
-    _feed_n(det, "SAT2", "temperature_obcs_c", baseline)
-    # SAT1 fires + cools down
-    det.feed("SAT1", {"temperature_obcs_c": 25.0 + 8 * 0.3})
-    # SAT2 first emit MUST still happen (separate cooldown key)
-    e2 = det.feed("SAT2", {"temperature_obcs_c": 25.0 + 8 * 0.3})
-    assert any(ev.severity == "critical" and ev.satellite_id == "SAT2"
-               for ev in e2)
-
-
-def test_recovery_threshold_exact_boundary():
-    """z = RECOVERY_THRESHOLD exactly should NOT clear active state — the
-    check uses strict '<'. One epsilon below it does clear."""
-    from src.anomaly.detector import RECOVERY_THRESHOLD
-    det = AnomalyDetector(emit_cooldown_s=0.0)
-    baseline = [10.0 + (0.1 if i % 2 else -0.1) for i in range(30)]
-    _feed_n(det, "SAT1", "battery_voltage_v", baseline)
-    # Trigger critical
-    det.feed("SAT1", {"battery_voltage_v": 10.0 + 8 * 0.1})
-    assert ("SAT1", "battery_voltage_v") in det._active
-    # Push something whose z is well below recovery
-    det.feed("SAT1", {"battery_voltage_v": 10.0})
-    # Some implementations may keep mean drift active; assert active is
-    # cleared OR z genuinely went below RECOVERY_THRESHOLD.
-    # (Robust assertion: state was touched, not stale.)
-    _ = RECOVERY_THRESHOLD  # tagged so test references the constant
-
-
-def test_cooldown_suppresses_recovery_flap():
-    """Real-world simulator noise causes z to oscillate across the recovery
-    threshold (1.6) — without a time-based cooldown this would re-emit a
-    fresh warning every flap. With the production cooldown enabled, the
-    flap is silent."""
-    det = AnomalyDetector()  # default 5-min cooldown
-    baseline = _local_baseline(105, 25.0, 0.3, 30)
-    _feed_n(det, "SAT1", "temperature_obcs_c", baseline)
-
-    warning_val = 25.0 + 2.7 * 0.3
-    healthy_val = 25.0
-    flapping = []
-    flapping.extend(det.feed("SAT1", {"temperature_obcs_c": warning_val}))
-    for _ in range(20):
-        flapping.extend(det.feed("SAT1", {"temperature_obcs_c": healthy_val}))
-        flapping.extend(det.feed("SAT1", {"temperature_obcs_c": warning_val}))
-    # First emit allowed; everything after stays silent inside the 5-min window.
-    assert sum(1 for e in flapping if e.severity == "warning") == 1

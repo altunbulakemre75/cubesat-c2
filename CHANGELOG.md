@@ -19,6 +19,27 @@
 - **Not yet wired in:** ingestion, storage, FDIR and commands still use the fixed
   simulator format.
 
+### Anomaly detection: no more alert flood
+- **The problem:** on normal simulator data the detector raised about 475 alerts an hour
+  for three satellites. It compared each value with the mean of its last 60 values at
+  2σ/3σ, which flags normal behaviour:
+  - temperature drift;
+  - battery and solar power following the orbit;
+  - solar power at 0 W through eclipse;
+  - ordinary noise (at 1 Hz, 2σ is crossed by ~5% of samples).
+- **Sudden changes only:** the detector now scores the step from the previous sample
+  against the parameter's recent step noise, at 5σ (warning) and 8σ (critical). Each
+  parameter has a noise floor, roughly sensor resolution. Slow drift past a safe value is
+  left to FDIR's fixed limits.
+- **Measured on the simulator model** (three satellites, 24 hours): 7 false alerts.
+  It still flags 218 of the 251 safe-mode battery drops the moment they happen. Each of
+  the other 33 came within 5 minutes of an earlier battery alert, inside the cooldown.
+- **Fewer repeats:** the cooldown is kept per severity. Before, a value alternating
+  between warning and critical re-alerted on every switch.
+- **Telemetry time:** samples more than 5 minutes apart (e.g. across passes) aren't
+  compared, and the cooldown runs in telemetry time.
+- **Bad values:** NaN or infinite values are skipped instead of corrupting the baseline.
+
 ## v0.1.1 — security and reliability release
 
 ### Security

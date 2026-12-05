@@ -152,6 +152,8 @@ def test_regression_anomaly_event_appevent_shape():
     assert "message" in body
     assert "timestamp" in body
     assert "severity" in body
+    # The detector needs the packet time to skip steps across pass gaps.
+    assert detector.feed.call_args.kwargs["at"] == telem.timestamp
 
 
 def test_regression_nats_subjects_use_recursive_wildcard():
