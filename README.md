@@ -156,8 +156,19 @@ and they show up on the dashboard within seconds. They also accept commands such
 | What | Where |
 |---|---|
 | Operator UI | `http://localhost:3000` (reachable from your network) |
-| Grafana | `http://localhost:3001` — password: `docker compose run --rm secrets show` |
 | API docs | `http://localhost:8000/docs` (this machine only) |
+
+The default install is the six core services (TimescaleDB, Redis, NATS, backend, frontend,
+simulator), about 270 MB of RAM. Prometheus, Grafana, Loki and Promtail are optional, about
+800 MB more:
+
+```bash
+docker compose --profile observability up -d
+```
+
+| What | Where |
+|---|---|
+| Grafana | `http://localhost:3001` — password: `docker compose run --rm secrets show` |
 | Prometheus | `http://localhost:9090` (this machine only) |
 
 > **Upgrading from v0.1.0 with an existing database volume?** The database keeps its old
@@ -214,7 +225,7 @@ Subsystem diagrams and rationale: [docs/MIMARI.md](docs/MIMARI.md)
 | Cache | Redis |
 | Frontend | React 18, Vite, TypeScript (strict), TailwindCSS |
 | 3D globe / charts | CesiumJS + satellite.js / Recharts |
-| Observability | Prometheus, Grafana, Loki |
+| Observability | Prometheus, Grafana, Loki (optional `observability` profile) |
 | Deployment | Docker Compose; Kubernetes manifests (experimental) |
 | CI | GitHub Actions — ruff, mypy --strict, pytest (with real TimescaleDB + NATS), vitest, build, Playwright |
 

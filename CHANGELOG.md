@@ -1,6 +1,14 @@
 # Changelog
 
 ## Unreleased
+### Lighter default install
+- **`docker compose up` starts the core only:** TimescaleDB, Redis, NATS, backend, frontend
+  and simulator, about 270 MB of RAM.
+- **Observability is opt-in:** Prometheus, Grafana, Loki and Promtail moved to the
+  `observability` profile (`docker compose --profile observability up -d`). They add about
+  800 MB, and Promtail's Docker socket access is no longer part of the default install.
+- **Production:** `docker-compose.prod.yml` needs the same flag, or
+  `COMPOSE_PROFILES=observability` in `.env`.
 
 ### Mission definition files (v0.2, step 1 of 4)
 - **New format:** a per-satellite TOML format that describes downlink frame layouts. It

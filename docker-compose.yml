@@ -1,12 +1,18 @@
 # CubeSat C2 — single-host environment
 # Usage: docker compose up
+#        docker compose --profile observability up    # + Prometheus, Grafana, Loki, Promtail
+#
+# The default is the six core services (TimescaleDB, Redis, NATS, backend,
+# frontend, simulator) plus the one-shot `secrets` generator, ~270 MB of RAM.
+# The observability profile adds ~800 MB, and Promtail needs the Docker socket.
 #
 # Security posture:
 # - No default passwords. The `secrets` service generates random
 #   credentials into the `cubesat-secrets` volume on first start and every
 #   service reads them from there (deployment/bootstrap/init-secrets.sh).
 #   Pin a value by setting it in .env, e.g. POSTGRES_PASSWORD=...
-# - Only the web UI (3000) and Grafana (3001) listen on the network.
+# - Only the web UI (3000) and, with the observability profile, Grafana
+#   (3001) listen on the network.
 #   TimescaleDB, Redis, NATS, Prometheus, Loki and the raw API bind to
 #   127.0.0.1: reachable from this machine for development, not from the LAN.
 # - NATS requires authentication with per-service permissions
@@ -199,6 +205,7 @@ services:
   prometheus:
     image: prom/prometheus:latest
     container_name: cubesat-prometheus
+    profiles: ["observability"]
     ports:
       - "127.0.0.1:9090:9090"
     volumes:
@@ -209,6 +216,7 @@ services:
   grafana:
     image: grafana/grafana:latest
     container_name: cubesat-grafana
+    profiles: ["observability"]
     ports:
       - "3001:3000"
     environment:
@@ -232,6 +240,7 @@ services:
   loki:
     image: grafana/loki:2.9.0
     container_name: cubesat-loki
+    profiles: ["observability"]
     ports:
       - "127.0.0.1:3100:3100"
     command: -config.file=/etc/loki/local-config.yaml
@@ -244,6 +253,7 @@ services:
   promtail:
     image: grafana/promtail:2.9.0
     container_name: cubesat-promtail
+    profiles: ["observability"]
     volumes:
       - ./deployment/loki/promtail-config.yml:/etc/promtail/config.yml
       - /var/lib/docker/containers:/var/lib/docker/containers:ro
