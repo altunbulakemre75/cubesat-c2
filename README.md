@@ -16,12 +16,29 @@ self-hosted, with no vendor lock-in.
 
 ---
 
+## Who is it for?
+
+- **Teams operating their own satellite**, or preparing to. It covers:
+  - commanding with approval and ACKs;
+  - scheduling onto passes over your own uplink station;
+  - FDIR alerts and telemetry history;
+  - your own packet definitions (in progress for v0.2).
+
+  With the bundled simulator you can rehearse the whole loop before launch.
+- **Not a listening-station tool.** If you receive and decode other people's satellites,
+  SatNOGS and the community's station software already do that well, including Doppler
+  correction and rotator control, which CubeSat C2 doesn't have. CubeSat C2 complements
+  them: it pulls TLEs and observations from SatNOGS.
+
+---
+
 ## Why this project?
 
-| Option | Problem |
+| Option | Trade-off |
 |---|---|
 | Commercial (STK, FreeFlyer) | Expensive, closed-source, out of reach for students |
 | OpenC3 COSMOS | Open-source, but a heavy multi-service install |
+| Yamcs | Mature open-source (AGPL) mission control in Java; telemetry and commands defined in XTCE or spreadsheets. No AX.25/KISS, SatNOGS or pass planning built in |
 | Homemade Python scripts | Every team reinvents the wheel |
 
 CubeSat C2 aims at the gap: one command to a working stack with a simulator, so a team can
