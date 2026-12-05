@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### Mission definition files (v0.2, step 1 of 4)
+- **New format:** a per-satellite TOML format that describes downlink frame layouts. It
+  supports:
+  - integers and floats in either byte order;
+  - bit fields;
+  - linear calibration, enums and alarm limits;
+  - frame matching by AX.25 callsign or CCSDS APID.
+
+  See [docs/MISSION_DEFINITION.md](docs/MISSION_DEFINITION.md).
+- **Validation:** every problem is reported at once, with the file and key path, and a
+  misspelled key gets a suggestion.
+- **Decoder:** a struct-based decoder turns a payload into engineering values. It has no
+  new dependencies.
+- **Example:** `missions/cubesat1.toml` describes the simulator satellite.
+- **Not yet wired in:** ingestion, storage, FDIR and commands still use the fixed
+  simulator format.
+
 ## v0.1.1 — security and reliability release
 
 ### Security
