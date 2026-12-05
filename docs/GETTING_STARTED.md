@@ -104,10 +104,20 @@ implementation.
 
 | Service | URL | Notes |
 |---|---|---|
-| Grafana | `http://localhost:3001` | user `admin`, password: `docker compose run --rm secrets show` |
 | API docs | `http://localhost:8000/docs` | this machine only |
-| Prometheus | `http://localhost:9090` | this machine only |
 | NATS monitoring | `http://localhost:8222` | this machine only |
+
+Prometheus, Grafana, Loki and Promtail are an optional profile. They are not started by
+default; they add about 800 MB of RAM, and Promtail needs access to the Docker socket.
+
+```bash
+docker compose --profile observability up -d
+```
+
+| Service | URL | Notes |
+|---|---|---|
+| Grafana | `http://localhost:3001` | user `admin`, password: `docker compose run --rm secrets show` |
+| Prometheus | `http://localhost:9090` | this machine only |
 
 ## Stopping
 
@@ -115,6 +125,8 @@ implementation.
 docker compose down          # stop containers, keep data and secrets
 docker compose down -v       # stop and delete all data, including generated secrets
 ```
+
+If you started the observability profile, pass `--profile observability` to `down` too.
 
 ## Troubleshooting
 

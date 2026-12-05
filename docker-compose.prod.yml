@@ -1,10 +1,12 @@
 # CubeSat C2 — Production overrides
-# Usage: docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+# Usage: docker compose -f docker-compose.yml -f docker-compose.prod.yml #          --profile observability up -d
 #
 # Differences from dev:
 #   - No volume mounts (code is baked into the image)
 #   - No --reload flag on uvicorn
-#   - Observability stack included by default
+# The observability stack (Prometheus, Grafana, Loki, Promtail) is the
+# `observability` profile, as in dev: keep --profile observability, or set
+# COMPOSE_PROFILES=observability in .env.
 
 services:
   backend:
