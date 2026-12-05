@@ -208,7 +208,9 @@ class TelemetryWriter:
             "solar_power_w": t.params.solar_power_w,
             "rssi_dbm": t.params.rssi_dbm,
         }
-        events = self._detector.feed(t.satellite_id, params)  # type: ignore[union-attr]
+        events = self._detector.feed(  # type: ignore[union-attr]
+            t.satellite_id, params, at=t.timestamp,
+        )
         if not events:
             return
 

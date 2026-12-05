@@ -78,8 +78,10 @@ learn the operations workflow before they have a satellite in orbit.
   - One alert per fault, with no duplicates after a restart.
   - FDIR raises alerts; it does **not** autonomously command safe mode. The operator
     decides.
-- **Anomaly detection.** Statistical z-score on a rolling window with hysteresis and
-  cooldown (no ML).
+- **Anomaly detection.** Statistical, no ML. It flags sudden changes: a sample-to-sample
+  step far outside the parameter's recent step noise (5σ warning, 8σ critical), with
+  hysteresis and a cooldown. Orbit trends and slow drift don't alert; fixed limits for
+  those are FDIR's job.
 
 ### Data pipeline
 - **NATS JetStream message bus.** One stream with 7-day retention; durable consumers.
