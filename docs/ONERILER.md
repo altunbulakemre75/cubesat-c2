@@ -180,11 +180,37 @@ birlikte yapılmalı.
 
 ---
 
-## Karar listesi (senden beklenenler)
+## Karar listesi
 
-1. Telemetri veri modeli: **A (dar tablo)** mı, **B (JSONB)** mi?
-2. Çözücü: yalnızca kendi çözücümüz mü, yoksa lisans kontrolünden sonra satnogs-decoders
-   eklentisi de mi?
-3. Demo için hangi uydu? (2. maddedeki kriterlere göre birlikte seçebiliriz.)
-4. Compose profillerine geçelim mi? (Varsayılan kurulumda Grafana olmaz.)
-5. `asyncpg-stubs` dev bağımlılığı eklensin mi?
+### Verilen kararlar (5 Aralık 2026)
+
+1. **Telemetri veri modeli: A, yani dar tablo.** Mevcut 7 kolon çekirdek parametreler
+   olarak kalıyor.
+2. **Çözücü: kendi çözücümüz ve SatNOGS DB'nin çözülmüş verisi.**
+   - Lisans kontrolü yapıldı: `satnogs-decoders` AGPLv3, `kaitaistruct` MIT.
+   - AGPL paketi Apache 2.0 çekirdeğe alınmıyor.
+   - SatNOGS'ta çözücüsü olan uydular için SatNOGS DB'nin API'den verdiği çözülmüş JSON
+     kullanılacak. Bunun için yeni bağımlılık gerekmiyor.
+3. **Tanım dosyaları bir klasörden okunacak.** `missions/*.toml` konteynere salt-okunur
+   bağlanacak. API ile yükleme sonraya kaldı.
+
+### Görev tanım dosyası: uygulama sırası
+
+1. **Format, doğrulama ve binary çözücü.** `backend/src/mission/` ve
+   [MISSION_DEFINITION.md](MISSION_DEFINITION.md). Hatta henüz bağlı değil.
+2. **Depolama.** `telemetry_values` hypertable'ı ve writer.
+3. **Ingestion.** Çerçeveler çağrı işareti veya APID ile tanıma eşlenecek. Simülatör de aynı
+   tanımla binary çerçeve üretecek.
+4. **Tanımdan türeyenler.** FDIR limitleri, komut politikası,
+   `GET /satellites/{id}/definition` ve frontend komut listesi.
+
+### Bekleyen kararlar
+
+1. Demo için hangi uydu? (2. maddedeki kriterlere göre birlikte seçebiliriz.)
+2. Compose profillerine geçelim mi? (Varsayılan kurulumda Grafana olmaz.)
+3. `asyncpg-stubs` dev bağımlılığı eklensin mi?
+4. **Mod sözlüğü.** Gerçek uyduların modları (`detumble` gibi) simülatörün 5 modundan
+   farklı olabilir.
+   - Politika motoru ve `telemetry.mode` kolonu şu an bu 5 moda bağlı.
+   - Tanım dosyasındaki `role = "mode"` enum'u bu sabit listeyi 3./4. adımda
+     değiştirmeli.
