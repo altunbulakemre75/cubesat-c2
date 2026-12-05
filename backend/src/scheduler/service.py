@@ -71,6 +71,18 @@ def _ack_subject_pattern() -> str:
     return "commands.ack.>"
 
 
+# A satellite we have no orbit for at all — no NORAD id, no TLE and no
+# computed passes — is on a continuous link: the bundled simulator, or a
+# satellite on a lab bench. There is no pass to wait for, so its commands go
+# out as soon as they are ready. Anything with orbital data keeps waiting for
+# a pass over an uplink station, even before its first TLE arrives. FDIR
+# treats satellites without passes the same way (see fdir/monitor.py).
+_CONTINUOUS_LINK = """
+    NOT EXISTS (SELECT 1 FROM satellites WHERE id = $1 AND norad_id IS NOT NULL)
+    AND NOT EXISTS (SELECT 1 FROM tle_history WHERE satellite_id = $1)
+    AND NOT EXISTS (SELECT 1 FROM pass_schedule WHERE satellite_id = $1)
+"""
+
 _STREAM = "cubesat"
 # One durable consumer that survives restarts, so ACKs that arrive while the
 # backend is down are still processed afterwards. v0.1.0 used
@@ -162,7 +174,8 @@ class CommandScheduler:
     async def _next_pass_aos(self, conn: asyncpg.Connection, satellite_id: str) -> datetime | None:
         """Start of the next usable uplink window: the current pass if one is
         in progress (with time left), otherwise the next AOS. Only stations
-        that can transmit count — SatNOGS stations are receive-only."""
+        that can transmit count — SatNOGS stations are receive-only. A
+        satellite on a continuous link can be commanded now."""
         start: datetime | None = await conn.fetchval(
             """
             SELECT GREATEST(p.aos, NOW())
@@ -176,6 +189,8 @@ class CommandScheduler:
             """,
             satellite_id, _MIN_WINDOW_LEFT_S,
         )
+        if start is None:
+            start = await conn.fetchval(f"SELECT NOW() WHERE {_CONTINUOUS_LINK}", satellite_id)
         return start
 
     # ─────────────────────────────────────────────────────────────────────
@@ -509,16 +524,17 @@ class CommandScheduler:
             logger.warning("NACK→DEAD | cmd=%s: %s", cmd_id, error)
 
     async def _window_open(self, conn: asyncpg.Connection, satellite_id: str) -> bool:
-        """Is the satellite inside a pass over an uplink-capable station now?"""
+        """Is the satellite inside a pass over an uplink-capable station now?
+        A satellite on a continuous link always is."""
         return bool(await conn.fetchval(
-            """
+            f"""
             SELECT EXISTS (
                 SELECT 1 FROM pass_schedule p
                   JOIN ground_stations g ON g.id = p.station_id
                  WHERE p.satellite_id = $1
                    AND g.uplink_capable AND g.active
                    AND p.aos <= NOW() AND p.los > NOW()
-            )
+            ) OR ({_CONTINUOUS_LINK})
             """,
             satellite_id,
         ))

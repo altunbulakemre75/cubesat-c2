@@ -109,6 +109,53 @@ def test_inactive_uplink_station_is_ignored(db: Db, test_dsn: str) -> None:
     assert _row(db, cmd)["status"] == "pending"
 
 
+# ── Satellites with no orbit data: continuous link ───────────────────────────
+# The bundled simulator (or a satellite on a lab bench) has no NORAD id, no TLE
+# and therefore no passes. v0.1.1 left every command for it pending forever, so
+# "Send Command" in the UI of a fresh install never reached the simulator.
+
+_ISS_TLE = (
+    "1 25544U 98067A   24001.50000000  .00016717  00000-0  10270-3 0  9005",
+    "2 25544  51.6400 208.9163 0006317  69.9862  25.2906 15.50377579 32574",
+)
+
+
+def test_satellite_without_orbit_data_is_commanded_without_waiting(
+    db: Db, test_dsn: str,
+) -> None:
+    cmd = _pending_command(db)
+
+    _schedule_once(test_dsn)
+
+    row = _row(db, cmd)
+    assert row["status"] == "scheduled"
+    assert row["scheduled_at"] <= datetime.now(UTC) + timedelta(seconds=5)
+
+
+def test_satellite_with_a_norad_id_waits_for_a_pass_before_its_tle_arrives(
+    db: Db, test_dsn: str,
+) -> None:
+    cmd = _pending_command(db)
+    db.execute("UPDATE satellites SET norad_id = 25544 WHERE id = 'SAT1'")
+
+    _schedule_once(test_dsn)
+
+    assert _row(db, cmd)["status"] == "pending"
+
+
+def test_satellite_with_a_tle_waits_for_a_pass(db: Db, test_dsn: str) -> None:
+    cmd = _pending_command(db)
+    db.execute(
+        "INSERT INTO tle_history (satellite_id, epoch, tle_line1, tle_line2) "
+        "VALUES ('SAT1', NOW(), $1, $2)",
+        *_ISS_TLE,
+    )
+
+    _schedule_once(test_dsn)
+
+    assert _row(db, cmd)["status"] == "pending"
+
+
 def test_stations_created_by_operators_are_uplink_capable_by_default(
     client: TestClient, db: Db,
 ) -> None:
